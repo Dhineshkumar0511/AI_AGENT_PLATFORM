@@ -1,0 +1,182 @@
+version: '3.8'
+
+services:
+  # ============================================
+  # DATABASE SERVICES
+  # ============================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: proctor_postgres
+    environment:
+      POSTGRES_DB: proctor_db
+      POSTGRES_USER: proctor
+      POSTGRES_PASSWORD: proctor_secret_2024
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proctor -d proctor_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - proctor_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: proctor_redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - proctor_network
+
+  minio:
+    image: minio/minio:latest
+    container_name: proctor_minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - proctor_network
+
+  # ============================================
+  # BACKEND SERVICES
+  # ============================================
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: proctor_backend
+    environment:
+      - DATABASE_URL=postgresql://proctor:proctor_secret_2024@postgres:5432/proctor_db
+      - REDIS_URL=redis://redis:6379
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin123
+      - JWT_SECRET=super_secret_jwt_key_change_in_production
+      - ENVIRONMENT=development
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+    networks:
+      - proctor_network
+    restart: unless-stopped
+
+  # Agent Runner Service
+  agent_runner:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.agents
+    container_name: proctor_agents
+    environment:
+      - DATABASE_URL=postgresql://proctor:proctor_secret_2024@postgres:5432/proctor_db
+      - REDIS_URL=redis://redis:6379
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin123
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+    networks:
+      - proctor_network
+    restart: unless-stopped
+
+  # Code Execution Sandbox
+  sandbox:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    container_name: proctor_sandbox
+    privileged: true
+    environment:
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - sandbox_temp:/tmp/sandbox
+    ports:
+      - "8001:8001"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - proctor_network
+    restart: unless-stopped
+
+  # ============================================
+  # FRONTEND
+  # ============================================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: proctor_frontend
+    environment:
+      - VITE_API_URL=http://localhost:8000
+      - VITE_WS_URL=ws://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    networks:
+      - proctor_network
+    restart: unless-stopped
+
+  # ============================================
+  # MOCK ATS SERVICE
+  # ============================================
+  mock_ats:
+    build:
+      context: ./mock_ats
+      dockerfile: Dockerfile
+    container_name: proctor_mock_ats
+    ports:
+      - "8002:8002"
+    networks:
+      - proctor_network
+    restart: unless-stopped
+
+networks:
+  proctor_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  sandbox_temp:
